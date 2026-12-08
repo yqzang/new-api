@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/admission"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -75,8 +77,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
-		ws          *websocket.Conn
+		newAPIError       *types.NewAPIError
+		ws                *websocket.Conn
+		upstreamAttempted bool
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -93,6 +96,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			if c.GetBool("priority_queue_stream_started") {
+				event := ""
+				payload := gin.H{"error": newAPIError.ToOpenAIError()}
+				if c.GetBool("priority_queue_events_started") {
+					event = "queue_error"
+					payload["status"] = newAPIError.StatusCode
+				} else if relayFormat == types.RelayFormatClaude {
+					event = "error"
+					payload = gin.H{"type": "error", "error": newAPIError.ToClaudeError()}
+				}
+				_ = writeQueueEvent(c, event, payload)
+				return
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError())
@@ -145,6 +161,35 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}
 
+	var queueClientContext, queuePermitContext context.Context
+	if usesPriorityQueue(request, relayInfo.RelayMode) {
+		clientRequest := c.Request
+		queueClientContext = clientRequest.Context()
+		defer func() { c.Request = clientRequest }()
+		permit, selectedInfo, queueErr := acquireRelayQueue(c, relayInfo)
+		relayInfo = selectedInfo
+		if queueErr != nil {
+			newAPIError = queueErr
+			return
+		}
+		queuePermitContext = permit.Context()
+		defer func() {
+			outcome := queueInferenceOutcome(newAPIError, upstreamAttempted, relayInfo.StreamStatus, clientRequest.Context().Err(), permit.Context().Err())
+			var first *int64
+			if relayInfo.HasSendResponse() {
+				value := max(int64(0), relayInfo.FirstResponseTime.Sub(relayInfo.StartTime).Milliseconds())
+				first = &value
+			}
+			if !permit.Bypass {
+				admission.EmitTo(permit.Pool(), model.QueueEventEnvelope{Type: "request_finished", ID: permit.ID(), Outcome: outcome, FirstProtocolMS: first})
+			}
+			permit.Release()
+		}()
+		// Keep queue delay separate from model first-response latency.
+		relayInfo.StartTime = relayInfo.StartTime.Add(permit.Wait)
+		relayInfo.FirstResponseTime = relayInfo.StartTime.Add(-time.Second)
+	}
+
 	tokens, err := service.EstimateRequestToken(c, meta, relayInfo)
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeCountTokenFailed)
@@ -192,11 +237,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.LastError = nil
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		if c.GetBool("priority_queue_managed") && c.Request.Context().Err() != nil {
+			newAPIError = priorityQueueError(c.Request.Context().Err())
+			break
+		}
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			break
+		}
+		if err := validateQueueRetryModel(c, relayInfo.RelayMode); err != nil {
+			newAPIError = priorityQueueError(err)
 			break
 		}
 		addUsedChannel(c, channel.Id)
@@ -217,6 +270,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		if id := c.GetString("priority_queue_request_id"); id != "" {
+			admission.EmitTo(c.GetString("priority_queue_pool"), model.QueueEventEnvelope{Type: "upstream_attempt_started", ID: id, Attempt: relayInfo.RetryIndex + 1})
+		}
+		upstreamAttempted = true
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -228,6 +285,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 
+		var clientErr, permitErr error
+		if queueClientContext != nil {
+			clientErr = queueClientContext.Err()
+		}
+		if queuePermitContext != nil {
+			permitErr = queuePermitContext.Err()
+		}
+		pressureOutcome := queueInferenceOutcome(newAPIError, true, relayInfo.StreamStatus, clientErr, permitErr)
+		relayInfo.PressureAttempt.Finish(pressureOutcome)
+		relayInfo.PressureAttempt = nil
 		if newAPIError == nil {
 			relayInfo.LastError = nil
 			return
@@ -299,6 +366,9 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
 	if info.ChannelMeta == nil {
+		if policyErr := service.ValidateSensitiveChannel(c, c.GetInt("channel_id")); policyErr != nil {
+			return nil, policyErr
+		}
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {
@@ -396,6 +466,8 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
 		}
 		service.AppendChannelAffinityAdminInfo(c, adminInfo)
+		service.AppendSensitivityAdminInfo(c, adminInfo)
+		service.AppendQueueHandoverAdminInfo(c, adminInfo)
 		other["admin_info"] = adminInfo
 		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
 		if startTime.IsZero() {

@@ -7,6 +7,9 @@ Makefile
 docs
 .eslintcache
 .gocache
+.gomodcache
+.gocache-temp
+.local-tests
 /web/node_modules
 /web/dist
 !THIRD-PARTY-LICENSES.md

@@ -17,6 +17,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/admission"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -448,8 +449,23 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, "error settling billing: "+err.Error())
+	settlementErr := SettleBilling(ctx, relayInfo, summary.Quota)
+	if settlementErr != nil {
+		logger.LogError(ctx, "error settling billing: "+settlementErr.Error())
+	}
+	if id := ctx.GetString("priority_queue_request_id"); id != "" {
+		quota := int64(summary.Quota)
+		e := model.QueueEventEnvelope{Type: "billing_settled", ID: id, Quota: &quota, BillingResult: "settled", UsageSource: "missing"}
+		if settlementErr != nil {
+			e.BillingResult = "failed"
+		}
+		if originUsage != nil && !common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) {
+			input, output := int64(billingUsage.PromptTokens), int64(billingUsage.CompletionTokens)
+			e.InputTokens, e.OutputTokens, e.UsageSource = &input, &output, "upstream"
+		} else if originUsage != nil {
+			e.UsageSource = "local_estimate"
+		}
+		admission.EmitTo(ctx.GetString("priority_queue_pool"), e)
 	}
 
 	logModel := summary.ModelName

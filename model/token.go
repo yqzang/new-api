@@ -1,9 +1,11 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -28,6 +30,7 @@ type Token struct {
 	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
 	Group              string         `json:"group" gorm:"default:''"`
 	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+	QueuePriority      int            `json:"queue_priority" gorm:"default:0"`
 	AutoGroups         string         `json:"-" gorm:"type:text"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 }
@@ -312,6 +315,35 @@ func (token *Token) Insert() error {
 	var err error
 	err = DB.Create(token).Error
 	return err
+}
+
+func (token *Token) UpdateQueuePriority(priority int) error {
+	if priority < 0 || priority > 100 {
+		return fmt.Errorf("queue priority must be between 0 and 100")
+	}
+	if token.Id <= 0 {
+		return errors.New("invalid token id")
+	}
+	// Read only the identity here: GetTokenById asynchronously refreshes the full cache.
+	var stored Token
+	if err := DB.Select("id", "key").First(&stored, token.Id).Error; err != nil {
+		return err
+	}
+	if err := DB.Model(&stored).Update("queue_priority", priority).Error; err != nil {
+		return err
+	}
+	token.QueuePriority = priority
+	if shouldUpdateRedis(true, nil) {
+		// Preserve live cached quota, including changes not yet flushed by batch settlement.
+		// Updating a missing hash would create a partial Token, so test existence atomically.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		key := fmt.Sprintf("token:%s", common.GenerateHMAC(stored.Key))
+		if err := common.RDB.Eval(ctx, `if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HSET', KEYS[1], 'QueuePriority', ARGV[1]) end return 0`, []string{key}, priority).Err(); err != nil {
+			return fmt.Errorf("queue priority saved but token cache update failed: %w", err)
+		}
+	}
+	return nil
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values

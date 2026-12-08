@@ -44,7 +44,14 @@ export function handleServerError(error: unknown) {
   }
 
   if (error instanceof AxiosError) {
-    errMsg = error.response?.data.title
+    const data = error.response?.data
+    const message = [data?.message, data?.title, error.message].find(
+      (value): value is string =>
+        typeof value === 'string' && value.trim().length > 0
+    )
+    if (message) errMsg = i18next.t(message)
+  } else if (error instanceof Error && error.message.trim()) {
+    errMsg = i18next.t(error.message)
   }
 
   toast.error(errMsg)

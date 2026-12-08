@@ -290,6 +290,10 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&PriorityQueueNamespace{}, &PriorityQueueModel{}, &PriorityQueueModelChange{},
+		&PriorityQueuePressurePolicy{}, &PriorityQueuePressureDecision{}, &PriorityQueuePressureRollup{},
+		&PriorityQueuePolicy{}, &PriorityQueuePolicyOperation{}, &PriorityQueueEvent{},
+		&PriorityQueueRequest{}, &PriorityQueueRollup{}, &PriorityQueueReport{}, &PriorityQueueTelemetrySession{},
 		&CasbinRule{},
 		&AuthzRole{},
 	)
@@ -353,6 +357,19 @@ func migrateDBFast() error {
 		{&SystemInstance{}, "SystemInstance"},
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
+		{&PriorityQueueNamespace{}, "PriorityQueueNamespace"},
+		{&PriorityQueueModel{}, "PriorityQueueModel"},
+		{&PriorityQueueModelChange{}, "PriorityQueueModelChange"},
+		{&PriorityQueuePressurePolicy{}, "PriorityQueuePressurePolicy"},
+		{&PriorityQueuePressureDecision{}, "PriorityQueuePressureDecision"},
+		{&PriorityQueuePressureRollup{}, "PriorityQueuePressureRollup"},
+		{&PriorityQueuePolicy{}, "PriorityQueuePolicy"},
+		{&PriorityQueuePolicyOperation{}, "PriorityQueuePolicyOperation"},
+		{&PriorityQueueEvent{}, "PriorityQueueEvent"},
+		{&PriorityQueueRequest{}, "PriorityQueueRequest"},
+		{&PriorityQueueRollup{}, "PriorityQueueRollup"},
+		{&PriorityQueueReport{}, "PriorityQueueReport"},
+		{&PriorityQueueTelemetrySession{}, "PriorityQueueTelemetrySession"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
