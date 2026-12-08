@@ -1,9 +1,11 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -28,6 +30,7 @@ type Token struct {
 	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
 	Group              string         `json:"group" gorm:"default:''"`
 	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+	QueuePriority      int            `json:"queue_priority" gorm:"default:0"`
 	AutoGroups         string         `json:"-" gorm:"type:text"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
@@ -308,6 +311,37 @@ func (token *Token) Insert() error {
 	var err error
 	err = DB.Create(token).Error
 	return err
+}
+
+func (token *Token) UpdateQueuePriority(priority int) error {
+	if priority < 0 || priority > 100 {
+		return fmt.Errorf("queue priority must be between 0 and 100")
+	}
+	if token.Id <= 0 {
+		return errors.New("invalid token id")
+	}
+	// Read only the identity needed to invalidate the signed cache metadata.
+	var stored Token
+	if err := DB.Select("id", "key").First(&stored, token.Id).Error; err != nil {
+		return err
+	}
+	if common.RedisEnabled {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := fenceTokenCacheForMutation(ctx, stored.Key); err != nil {
+			return fmt.Errorf("fence token cache before queue priority update: %w", err)
+		}
+		// Invalidate signed metadata while keeping quota counters available to
+		// in-flight reservations. Cache hydration repairs the MAC after the fence.
+		if err := common.RDB.HDel(ctx, getTokenCacheKey(stored.Key), "CacheMAC").Err(); err != nil {
+			return fmt.Errorf("invalidate token cache before queue priority update: %w", err)
+		}
+	}
+	if err := DB.Model(&stored).Update("queue_priority", priority).Error; err != nil {
+		return err
+	}
+	token.QueuePriority = priority
+	return nil
 }
 
 // Update Make sure your token's fields is completed, because this will update non-zero values

@@ -191,6 +191,26 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
+	// router/api-router.go: /api/priority-queue (RootAuth).
+	"GET /api/priority-queue/models":              accessTokenScopeRule("ops:read"),
+	"GET /api/priority-queue/models/history":      accessTokenScopeRule("ops:read"),
+	"POST /api/priority-queue/models":             accessTokenScopeRule("ops:write"),
+	"GET /api/priority-queue/stats":               accessTokenScopeRule("ops:read"),
+	"GET /api/priority-queue/overview":            accessTokenScopeRule("ops:read"),
+	"GET /api/priority-queue/policies":            accessTokenScopeRule("ops:read"),
+	"POST /api/priority-queue/policy/preview":     accessTokenScopeRule("ops:read"),
+	"POST /api/priority-queue/policy/publish":     accessTokenScopeRule("ops:write"),
+	"GET /api/priority-queue/reports":             accessTokenScopeRule("ops:read"),
+	"POST /api/priority-queue/reports":            accessTokenScopeRule("ops:write"),
+	"GET /api/priority-queue/reports/:id":         accessTokenScopeRule("ops:read"),
+	"GET /api/priority-queue/pressure":            accessTokenScopeRule("ops:read"),
+	"GET /api/priority-queue/pressure/decisions":  accessTokenScopeRule("ops:read"),
+	"PUT /api/priority-queue/pressure/policy":     accessTokenScopeRule("ops:write"),
+	"PUT /api/priority-queue/pressure/override":   accessTokenScopeRule("ops:write"),
+	"PUT /api/priority-queue/tokens/priority":     accessTokenScopeRule("api_key:write"),
+	"PUT /api/priority-queue/tokens/:id/priority": accessTokenScopeRule("api_key:write"),
+	"POST /api/priority-queue/stale/:id/reclaim":  accessTokenScopeRule("ops:write"),
+
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
 	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),

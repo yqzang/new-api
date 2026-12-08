@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/admission"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -76,8 +78,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
-		ws          *websocket.Conn
+		newAPIError       *types.NewAPIError
+		ws                *websocket.Conn
+		upstreamAttempted bool
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -105,6 +108,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
+			if c.GetBool("priority_queue_stream_started") {
+				event := ""
+				payload := gin.H{"error": newAPIError.ToOpenAIError(upstreamURLs...)}
+				if c.GetBool("priority_queue_events_started") {
+					event = "queue_error"
+					payload["status"] = newAPIError.StatusCode
+				} else if relayFormat == types.RelayFormatClaude {
+					event = "error"
+					payload = gin.H{"type": "error", "error": newAPIError.ToClaudeError(upstreamURLs...)}
+				}
+				_ = writeQueueEvent(c, event, payload)
+				return
+			}
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				helper.StreamErrorData(c, relayFormat, newAPIError)
@@ -176,8 +192,40 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	var queueClientContext, queuePermitContext context.Context
+	if usesPriorityQueue(request, relayInfo.RelayMode) {
+		clientRequest := c.Request
+		queueClientContext = clientRequest.Context()
+		defer func() { c.Request = clientRequest }()
+		permit, selectedInfo, queueErr := acquireRelayQueue(c, relayInfo)
+		if selectedInfo != relayInfo {
+			selectedInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		}
+		relayInfo = selectedInfo
+		if queueErr != nil {
+			newAPIError = queueErr
+			return
+		}
+		queuePermitContext = permit.Context()
+		defer func() {
+			outcome := queueInferenceOutcome(newAPIError, upstreamAttempted, relayInfo.StreamStatus, clientRequest.Context().Err(), permit.Context().Err())
+			var first *int64
+			if relayInfo.HasSendResponse() {
+				value := max(int64(0), relayInfo.FirstResponseTime.Sub(relayInfo.StartTime).Milliseconds())
+				first = &value
+			}
+			if !permit.Bypass {
+				admission.EmitTo(permit.Pool(), model.QueueEventEnvelope{Type: "request_finished", ID: permit.ID(), Outcome: outcome, FirstProtocolMS: first})
+			}
+			permit.Release()
+		}()
+		// Keep queue delay separate from model first-response latency.
+		relayInfo.StartTime = relayInfo.StartTime.Add(permit.Wait)
+		relayInfo.FirstResponseTime = relayInfo.StartTime.Add(-time.Second)
+	}
+
 	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled && !c.GetBool("priority_queue_stream_started") {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
@@ -203,11 +251,19 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0
+		if c.GetBool("priority_queue_managed") && c.Request.Context().Err() != nil {
+			newAPIError = priorityQueueError(c.Request.Context().Err())
+			break
+		}
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			break
+		}
+		if err := validateQueueRetryModel(c, relayInfo.RelayMode); err != nil {
+			newAPIError = priorityQueueError(err)
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
@@ -231,6 +287,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
+		if id := c.GetString("priority_queue_request_id"); id != "" {
+			admission.EmitTo(c.GetString("priority_queue_pool"), model.QueueEventEnvelope{Type: "upstream_attempt_started", ID: id, Attempt: relayInfo.RetryIndex + 1})
+		}
+		upstreamAttempted = true
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -243,6 +303,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		finishReply()
 
+		var clientErr, permitErr error
+		if queueClientContext != nil {
+			clientErr = queueClientContext.Err()
+		}
+		if queuePermitContext != nil {
+			permitErr = queuePermitContext.Err()
+		}
+		pressureOutcome := queueInferenceOutcome(newAPIError, true, relayInfo.StreamStatus, clientErr, permitErr)
+		relayInfo.PressureAttempt.Finish(pressureOutcome)
+		relayInfo.PressureAttempt = nil
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
@@ -309,6 +379,9 @@ var upgrader = websocket.Upgrader{
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
 	if info.ChannelMeta == nil {
+		if policyErr := service.ValidateSensitiveChannel(c, c.GetInt("channel_id")); policyErr != nil {
+			return nil, policyErr
+		}
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
 		if !autoBan {

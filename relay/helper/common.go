@@ -196,10 +196,15 @@ func requestContextDone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
 }
 
-func SetEventStreamHeaders(c *gin.Context) {
+// SetEventStreamHeaders installs the stream write budget and returns the writer
+// without that budget for callers that set and clear their own write deadline.
+func SetEventStreamHeaders(c *gin.Context) gin.ResponseWriter {
 	// 检查是否已经设置过头部
 	if _, exists := c.Get("event_stream_headers_set"); exists {
-		return
+		if writer, ok := c.Writer.(*streamResponseWriter); ok {
+			return writer.ResponseWriter
+		}
+		return c.Writer
 	}
 
 	// 设置标志，表示头部已经设置过
@@ -210,7 +215,9 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	writer := c.Writer
+	c.Writer = &streamResponseWriter{ResponseWriter: writer}
+	return writer
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {

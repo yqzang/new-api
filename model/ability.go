@@ -72,12 +72,16 @@ func GetAllEnableAbilities() []Ability {
 	return abilities
 }
 
-func getPriority(group string, model string, retry int) (int, error) {
+func getPriority(group string, model string, retry int, allowedChannelIDs []int) (int, error) {
 
 	var priorities []int
-	err := DB.Model(&Ability{}).
+	query := DB.Model(&Ability{}).
 		Select("DISTINCT(priority)").
-		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
+		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
+	if allowedChannelIDs != nil {
+		query = query.Where("channel_id IN ?", allowedChannelIDs)
+	}
+	err := query.
 		Order("priority DESC").              // 按优先级降序排序
 		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
 
@@ -87,6 +91,9 @@ func getPriority(group string, model string, retry int) (int, error) {
 	}
 
 	if len(priorities) == 0 {
+		if allowedChannelIDs != nil {
+			return 0, nil // No eligible internal channel in this group.
+		}
 		// 如果没有查询到优先级，则返回错误
 		return 0, errors.New("database consistency is broken")
 	}
@@ -102,16 +109,22 @@ func getPriority(group string, model string, retry int) (int, error) {
 	return priorityToUse, nil
 }
 
-func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
+func getChannelQuery(group string, model string, retry int, allowedChannelIDs []int) (*gorm.DB, error) {
 	maxPrioritySubQuery := DB.Model(&Ability{}).Select("MAX(priority)").Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
+	if allowedChannelIDs != nil {
+		maxPrioritySubQuery = maxPrioritySubQuery.Where("channel_id IN ?", allowedChannelIDs)
+	}
 	channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery)
 	if retry != 0 {
-		priority, err := getPriority(group, model, retry)
+		priority, err := getPriority(group, model, retry, allowedChannelIDs)
 		if err != nil {
 			return nil, err
 		} else {
 			channelQuery = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = ?", group, model, true, priority)
 		}
+	}
+	if allowedChannelIDs != nil {
+		channelQuery = channelQuery.Where("channel_id IN ?", allowedChannelIDs)
 	}
 
 	return channelQuery, nil
@@ -122,9 +135,18 @@ func GetChannel(
 	model string,
 	retry int,
 	filters []dto.ChannelFilter,
+	allowedChannelIDs ...[]int,
 ) (*Channel, error) {
+	query := DB.Where(commonGroupCol+" = ? and enabled = ?", group, true).Order("priority DESC, weight DESC")
+	if len(allowedChannelIDs) > 0 && allowedChannelIDs[0] != nil {
+		if len(allowedChannelIDs[0]) == 0 {
+			return nil, nil
+		}
+		query = query.Where("channel_id IN ?", allowedChannelIDs[0])
+	}
+	query = query.Session(&gorm.Session{})
 	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	err := query.Where("model = ?", model).Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +154,7 @@ func GetChannel(
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		err = query.Where("model = ?", normalized).Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}

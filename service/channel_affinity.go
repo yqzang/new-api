@@ -648,6 +648,14 @@ func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
 	return meta.SkipRetry
 }
 
+// ResetChannelAffinityContext detaches a request from a previous model without
+// invalidating that model's shared affinity cache.
+func ResetChannelAffinityContext(c *gin.Context) {
+	for _, key := range []string{ginKeyChannelAffinityCacheKey, ginKeyChannelAffinityTTLSeconds, ginKeyChannelAffinityMeta, ginKeyChannelAffinityLogInfo, ginKeyChannelAffinitySkipRetry} {
+		c.Set(key, nil)
+	}
+}
+
 func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	if c == nil {
 		return false

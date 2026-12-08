@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { lazy, Suspense } from 'react'
+
 import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
@@ -26,7 +28,14 @@ import { UpdateCheckerSection } from '../maintenance/update-checker-section'
 import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 
+const PriorityQueueSection = lazy(() => import('./priority-queue'))
+
 const OPERATIONS_SECTIONS = [
+  {
+    id: 'priority-queue',
+    titleKey: 'Priority queue',
+    build: () => <Suspense fallback={null}><PriorityQueueSection /></Suspense>,
+  },
   {
     id: 'behavior',
     titleKey: 'System Behavior',

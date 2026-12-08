@@ -31,6 +31,7 @@ import (
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/admission"
 	"github.com/QuantumNous/new-api/service/authz"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -188,6 +189,15 @@ func main() {
 	// (DB-lease dedup across masters + run history), then start the runner that
 	// schedules and executes them. Master-only execution and the UpdateTask
 	// switch are enforced inside the runner and each handler's Enabled().
+	if admission.Enabled() {
+		stopQueueRuntimes, err := admission.StartConfiguredRuntimes(context.Background())
+		if err != nil {
+			common.FatalLog("priority queue startup failed: " + err.Error())
+			return
+		}
+		defer stopQueueRuntimes()
+	}
+	service.RegisterSystemTaskHandler(service.PriorityQueueReportHandler{})
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 
@@ -236,14 +246,27 @@ func main() {
 	if port == "" {
 		port = strconv.Itoa(*common.Port)
 	}
+	network := os.Getenv("HTTP_LISTEN_NETWORK")
+	if network == "" {
+		network = "tcp"
+	}
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		common.FatalLog("HTTP_LISTEN_NETWORK must be tcp, tcp4 or tcp6")
+		return
+	}
 
 	srv := &http.Server{
 		Addr:    net.JoinHostPort(host, port),
 		Handler: server,
 	}
+	listener, err := net.Listen(network, srv.Addr)
+	if err != nil {
+		common.FatalLog("failed to listen for HTTP requests: " + err.Error())
+		return
+	}
 
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
 		}
 	}()
@@ -328,6 +351,9 @@ func InitResources() error {
 	common.InitEnv()
 
 	logger.SetupLogger()
+	if err = service.InitDataSensitivityPolicy(os.Getenv("DATA_SENSITIVITY_POLICY")); err != nil {
+		return err
+	}
 
 	// Initialize model settings
 	ratio_setting.InitRatioSettings()

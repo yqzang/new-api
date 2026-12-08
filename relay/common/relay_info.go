@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
+	"github.com/QuantumNous/new-api/pkg/upstream_pressure"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
@@ -82,6 +83,7 @@ type TokenCountMeta struct {
 }
 
 type RelayInfo struct {
+	PressureAttempt   *upstream_pressure.Attempt
 	TokenId           int
 	TokenKey          string
 	TokenGroup        string

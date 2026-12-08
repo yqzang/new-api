@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -22,6 +23,47 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHandleGroupRatioIgnoresClearedAutoGroup(t *testing.T) {
+	savedGroups := ratio_setting.GroupRatio2JSONString()
+	savedSpecialGroups := ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedGroups))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(savedSpecialGroups))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":2,"vip":3}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"staff":{"default":1.25}}`))
+
+	for _, tc := range []struct {
+		name        string
+		autoGroup   any
+		userGroup   string
+		wantGroup   string
+		wantRatio   float64
+		wantSpecial bool
+	}{
+		{"cleared group retains selected group", nil, "default", "default", 2, false},
+		{"empty group retains selected group", "", "default", "default", 2, false},
+		{"invalid type retains selected group", 1, "default", "default", 2, false},
+		{"valid auto group overrides selected group", "vip", "default", "vip", 3, false},
+		{"cleared group retains special ratio", nil, "staff", "default", 1.25, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, tc.autoGroup)
+			info := &relaycommon.RelayInfo{UserGroup: tc.userGroup, UsingGroup: "default"}
+			var ratio float64
+			var special bool
+			require.NotPanics(t, func() {
+				price := HandleGroupRatio(c, info)
+				ratio, special = price.GroupRatio, price.HasSpecialRatio
+			})
+			assert.Equal(t, tc.wantGroup, info.UsingGroup)
+			assert.Equal(t, tc.wantRatio, ratio)
+			assert.Equal(t, tc.wantSpecial, special)
+		})
+	}
+}
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	gin.SetMode(gin.TestMode)

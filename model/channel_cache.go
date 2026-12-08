@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -125,22 +126,37 @@ func GetRandomSatisfiedChannel(
 	model string,
 	retry int,
 	filters []dto.ChannelFilter,
+	allowedChannelIDs ...[]int,
 ) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters)
+		return GetChannel(group, model, retry, filters, allowedChannelIDs...)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
 	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	candidatesForModel := func(routingModel string) []int {
+		candidates := group2model2channels[group][routingModel]
+		if len(allowedChannelIDs) > 0 && allowedChannelIDs[0] != nil {
+			permitted := make([]int, 0, len(candidates))
+			for _, id := range candidates {
+				if slices.Contains(allowedChannelIDs[0], id) {
+					permitted = append(permitted, id)
+				}
+			}
+			candidates = permitted
+		}
+		channels, _ := filterCandidateIDs(candidates, model, filters)
+		return channels
+	}
+	channels := candidatesForModel(model)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		channels = candidatesForModel(normalizedModel)
 	}
 
 	if len(channels) == 0 {

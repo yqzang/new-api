@@ -58,11 +58,14 @@ func invalidateTokenCacheForMutation(key string) error {
 		return nil
 	}
 	ctx := context.Background()
-	err := common.RDB.Set(ctx, getTokenCacheFenceKey(key), 1, time.Duration(tokenCacheFenceSeconds)*time.Second).Err()
-	if err != nil {
+	if err := fenceTokenCacheForMutation(ctx, key); err != nil {
 		return err
 	}
 	return common.RDB.Del(ctx, getTokenCacheKey(key)).Err()
+}
+
+func fenceTokenCacheForMutation(ctx context.Context, key string) error {
+	return common.RDB.Set(ctx, getTokenCacheFenceKey(key), 1, time.Duration(tokenCacheFenceSeconds)*time.Second).Err()
 }
 
 // cacheInitToken publishes database metadata when the hash is cold or fails
@@ -109,7 +112,7 @@ redis.call('HSET', KEYS[1],
   'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
   'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
   'AutoGroups', ARGV[14], 'AllowUserQuotaQuery', ARGV[17],
-  'CacheExpiresAt', ARGV[19], 'CacheMAC', ARGV[20])
+  'CacheExpiresAt', ARGV[19], 'CacheMAC', ARGV[20], 'QueuePriority', ARGV[23])
 for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
   if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
     redis.call('HSET', KEYS[1], counter[1], counter[2])
@@ -131,7 +134,7 @@ return 1`
 		token.AutoGroups, token.RemainQuota, token.UsedQuota,
 		strconv.FormatBool(token.AllowUserQuotaQuery),
 		tokenCacheTTLSeconds(),
-		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC,
+		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC, token.QueuePriority,
 	).Int()
 }
 
